@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader
 
 from dataloader import TestDataset
 
+
 class KGEModel(nn.Module):
     def __init__(self, model_name, nentity, nrelation, hidden_dim, gamma, 
                  double_entity_embedding=False, double_relation_embedding=False):
@@ -54,6 +55,26 @@ class KGEModel(nn.Module):
             a=-self.embedding_range.item(), 
             b=self.embedding_range.item()
         )
+
+        # =====================================================
+# ERotatE Low-Rank Relation Representation
+# =====================================================
+
+        self.low_rank_dim = 128
+
+        self.relation_code = nn.Parameter(
+            torch.empty(nrelation, self.low_rank_dim)
+        )
+
+        nn.init.xavier_uniform_(self.relation_code)
+
+        self.relation_decoder = nn.Linear(
+            self.low_rank_dim,
+            self.relation_dim,
+            bias=False
+        )
+
+        nn.init.xavier_uniform_(self.relation_decoder.weight)
         
         if model_name == 'pRotatE':
             self.modulus = nn.Parameter(torch.Tensor([[0.5 * self.embedding_range.item()]]))

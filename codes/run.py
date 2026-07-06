@@ -44,6 +44,7 @@ def parse_args(args=None):
     
     parser.add_argument('-n', '--negative_sample_size', default=128, type=int)
     parser.add_argument('-d', '--hidden_dim', default=500, type=int)
+    parser.add_argument('--low_rank_dim', default=128, type=int, help='Low-rank dimension for ERotatE')
     parser.add_argument('-g', '--gamma', default=12.0, type=float)
     parser.add_argument('-adv', '--negative_adversarial_sampling', action='store_true')
     parser.add_argument('-a', '--adversarial_temperature', default=1.0, type=float)
@@ -226,6 +227,7 @@ def main(args):
         gamma=args.gamma,
         double_entity_embedding=args.double_entity_embedding,
         double_relation_embedding=args.double_relation_embedding
+        low_rank_dim=args.low_rank_dim
     )
     
     logging.info('Model Parameter Configuration:')
