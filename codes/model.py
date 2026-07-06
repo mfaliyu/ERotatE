@@ -21,7 +21,7 @@ from dataloader import TestDataset
 
 class KGEModel(nn.Module):
     def __init__(self, model_name, nentity, nrelation, hidden_dim, gamma, 
-                 double_entity_embedding=False, double_relation_embedding=False):
+                 double_entity_embedding=False, double_relation_embedding=False, low_rank_dim=128):
         super(KGEModel, self).__init__()
         self.model_name = model_name
         self.nentity = nentity
@@ -60,7 +60,7 @@ class KGEModel(nn.Module):
 # ERotatE Low-Rank Relation Representation
 # =====================================================
 
-        self.low_rank_dim = 128
+        self.low_rank_dim = low_rank_dim
 
         self.relation_code = nn.Parameter(
             torch.empty(nrelation, self.low_rank_dim)
@@ -88,7 +88,29 @@ class KGEModel(nn.Module):
 
         if model_name == 'ComplEx' and (not double_entity_embedding or not double_relation_embedding):
             raise ValueError('ComplEx should use --double_entity_embedding and --double_relation_embedding')
-        
+    
+    def get_relation_representation(self, relation_index):
+
+        if self.model_name == 'ERotatE':
+
+            relation_code = torch.index_select(
+                self.relation_code,
+                dim=0,
+                index=relation_index
+            )
+
+            relation = self.reconstruct_relation(relation_code)
+
+        else:
+
+            relation = torch.index_select(
+                self.relation_embedding,
+                dim=0,
+                index=relation_index
+            )
+
+        return relation
+   
     def forward(self, sample, mode='single'):
         '''
         Forward function that calculate the score of a batch of triples.
@@ -109,12 +131,10 @@ class KGEModel(nn.Module):
                 index=sample[:,0]
             ).unsqueeze(1)
             
-            relation = torch.index_select(
-                self.relation_embedding, 
-                dim=0, 
-                index=sample[:,1]
+            relation = self.get_relation_representation(
+                sample[:,1]
             ).unsqueeze(1)
-            
+
             tail = torch.index_select(
                 self.entity_embedding, 
                 dim=0, 
@@ -131,10 +151,8 @@ class KGEModel(nn.Module):
                 index=head_part.view(-1)
             ).view(batch_size, negative_sample_size, -1)
             
-            relation = torch.index_select(
-                self.relation_embedding, 
-                dim=0, 
-                index=tail_part[:, 1]
+            relation = self.get_relation_representation(
+                tail_part[:,1]
             ).unsqueeze(1)
             
             tail = torch.index_select(
@@ -153,10 +171,8 @@ class KGEModel(nn.Module):
                 index=head_part[:, 0]
             ).unsqueeze(1)
             
-            relation = torch.index_select(
-                self.relation_embedding,
-                dim=0,
-                index=head_part[:, 1]
+            relation = self.get_relation_representation(
+                head_part[:,1]
             ).unsqueeze(1)
             
             tail = torch.index_select(
@@ -218,50 +234,63 @@ class KGEModel(nn.Module):
 
         score = score.sum(dim = 2)
         return score
+    def reconstruct_relation(self, relation_code):
 
-    def RotatE(self, head, relation, tail, mode):
+        return self.relation_decoder(relation_code)
+    def RotatEScore(self, head, relation, tail, mode):
+
         pi = 3.14159265358979323846
-        
+
         re_head, im_head = torch.chunk(head, 2, dim=2)
         re_tail, im_tail = torch.chunk(tail, 2, dim=2)
 
-        #Make phases of relations uniformly distributed in [-pi, pi]
-
-        phase_relation = relation/(self.embedding_range.item()/pi)
+        phase_relation = relation / (self.embedding_range.item() / pi)
 
         re_relation = torch.cos(phase_relation)
         im_relation = torch.sin(phase_relation)
 
         if mode == 'head-batch':
+
             re_score = re_relation * re_tail + im_relation * im_tail
             im_score = re_relation * im_tail - im_relation * re_tail
+
             re_score = re_score - re_head
             im_score = im_score - im_head
+
         else:
+
             re_score = re_head * re_relation - im_head * im_relation
             im_score = re_head * im_relation + im_head * re_relation
+
             re_score = re_score - re_tail
             im_score = im_score - im_tail
 
-        score = torch.stack([re_score, im_score], dim = 0)
-        score = score.norm(dim = 0)
+        score = torch.stack([re_score, im_score], dim=0)
+        score = score.norm(dim=0)
 
-        score = self.gamma.item() - score.sum(dim = 2)
+        score = self.gamma.item() - score.sum(dim=2)
+
         return score
-    
+
+    def RotatE(self, head, relation, tail, mode):
+
+        return self.RotatEScore(
+        head,
+        relation,
+        tail,
+        mode
+    )
+
     def ERotatE(self, head, relation, tail, mode):
-        """
-        ERotatE Version 1 (Baseline)
 
-        This version is intentionally identical to RotatE.
-        Future versions will introduce:
-        1. Low-rank relation embeddings
-        2. Adaptive rank allocation
-        3. Memory-efficient relation representation
-        """
+        return self.RotatEScore(
+            head,
+            relation,
+            tail,
+            mode
+    )
 
-        return self.RotatE(head, relation, tail, mode)
-
+    
     def pRotatE(self, head, relation, tail, mode):
         pi = 3.14159262358979323846
         
