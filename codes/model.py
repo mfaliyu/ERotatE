@@ -68,12 +68,16 @@ class KGEModel(nn.Module):
 
         nn.init.xavier_uniform_(self.relation_code)
 
-        self.relation_decoder = nn.Linear(
-            self.low_rank_dim,
-            self.relation_dim,
-            bias=False
+        self.relation_decoder = nn.Sequential(
+            nn.Linear(self.low_rank_dim, self.relation_dim, bias=False)
         )
+        nn.init.xavier_uniform_(self.relation_decoder.weight)
 
+        nn.init.uniform_(
+            self.relation_code,
+            a=-self.embedding_range.item(),
+            b=self.embedding_range.item()
+        )
         nn.init.xavier_uniform_(self.relation_decoder.weight)
         
         if model_name == 'pRotatE':
@@ -87,7 +91,7 @@ class KGEModel(nn.Module):
             raise ValueError('RotatE should use --double_entity_embedding')
 
         if model_name == 'ComplEx' and (not double_entity_embedding or not double_relation_embedding):
-            raise ValueError('ComplEx should use --double_entity_embedding and --double_relation_embedding')
+            raise ValueError('%s should use --double_entity_embedding' % model_name)
     
     def get_relation_representation(self, relation_index):
 
