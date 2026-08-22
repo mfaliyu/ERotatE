@@ -49,38 +49,49 @@ class KGEModel(nn.Module):
             b=self.embedding_range.item()
         )
         
-        self.relation_embedding = nn.Parameter(torch.zeros(nrelation, self.relation_dim))
-        nn.init.uniform_(
-            tensor=self.relation_embedding, 
-            a=-self.embedding_range.item(), 
-            b=self.embedding_range.item()
-        )
-
-        # =====================================================
-# ERotatE Low-Rank Relation Representation
+       # =====================================================
+# Relation Representation
 # =====================================================
 
         self.low_rank_dim = low_rank_dim
 
-        self.relation_code = nn.Parameter(
-            torch.empty(nrelation, self.low_rank_dim)
-        )
+        if self.model_name == 'ERotatE':
 
-        nn.init.xavier_uniform_(self.relation_code)
+            # Low-rank relation-specific latent codes
+            self.relation_code = nn.Parameter(
+                torch.empty(nrelation, self.low_rank_dim)
+            )
 
-        self.relation_decoder = nn.Linear(
-            self.low_rank_dim,
-            self.relation_dim,
-            bias=False
-        )
+            nn.init.uniform_(
+                self.relation_code,
+                a=-self.embedding_range.item(),
+                b=self.embedding_range.item()
+            )
 
-        nn.init.uniform_(
-            self.relation_code,
-            a=-self.embedding_range.item(),
-            b=self.embedding_range.item()
-        )
+            # Shared decoder for reconstructing full relation embeddings
+            self.relation_decoder = nn.Linear(
+                self.low_rank_dim,
+                self.relation_dim,
+                bias=False
+            )
 
-        nn.init.xavier_uniform_(self.relation_decoder.weight)
+            nn.init.xavier_uniform_(
+                self.relation_decoder.weight
+            )
+
+        else:
+
+            # Original full-dimensional relation embedding
+            self.relation_embedding = nn.Parameter(
+                torch.zeros(nrelation, self.relation_dim)
+            )
+
+            nn.init.uniform_(
+                tensor=self.relation_embedding,
+                a=-self.embedding_range.item(),
+                b=self.embedding_range.item()
+            )
+        
         if model_name == 'pRotatE':
             self.modulus = nn.Parameter(torch.Tensor([[0.5 * self.embedding_range.item()]]))
         
@@ -356,13 +367,43 @@ class KGEModel(nn.Module):
         loss = (positive_sample_loss + negative_sample_loss)/2
         
         if args.regularization != 0.0:
-            #Use L3 regularization for ComplEx and DistMult
-            regularization = args.regularization * (
-                model.entity_embedding.norm(p = 3)**3 + 
-                model.relation_embedding.norm(p = 3).norm(p = 3)**3
+# Apply L3 regularization to trainable embeddings
+            entity_regularization = (
+                model.entity_embedding.norm(p=3) ** 3
             )
+
+            if model.model_name == 'ERotatE':
+
+                relation_regularization = (
+                    model.relation_code.norm(p=3) ** 3
+                )
+
+                decoder_regularization = (
+                    model.relation_decoder.weight.norm(p=3) ** 3
+                )
+
+                regularization = args.regularization * (
+                    entity_regularization
+                    + relation_regularization
+                    + decoder_regularization
+                )
+
+            else:
+
+                relation_regularization = (
+                    model.relation_embedding.norm(p=3) ** 3
+                )
+
+                regularization = args.regularization * (
+                    entity_regularization
+                    + relation_regularization
+                )
+
             loss = loss + regularization
-            regularization_log = {'regularization': regularization.item()}
+
+            regularization_log = {
+                'regularization': regularization.item()
+            }
         else:
             regularization_log = {}
             

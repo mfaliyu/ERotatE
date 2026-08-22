@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import random
+import time
 
 import numpy as np
 import torch
@@ -86,6 +87,7 @@ def override_config(args):
     args.double_entity_embedding = argparse_dict['double_entity_embedding']
     args.double_relation_embedding = argparse_dict['double_relation_embedding']
     args.hidden_dim = argparse_dict['hidden_dim']
+    args.low_rank_dim = argparse_dict.get('low_rank_dim', args.low_rank_dim)
     args.test_batch_size = argparse_dict['test_batch_size']
     
 def save_model(model, optimizer, save_variable_list, args):
@@ -111,11 +113,75 @@ def save_model(model, optimizer, save_variable_list, args):
         entity_embedding
     )
     
-    relation_embedding = model.relation_embedding.detach().cpu().numpy()
-    np.save(
-        os.path.join(args.save_path, 'relation_embedding'), 
-        relation_embedding
-    )
+    if model.model_name == 'ERotatE':
+
+        # Save low-rank relation codes
+        relation_code = (
+            model.relation_code
+            .detach()
+            .cpu()
+            .numpy()
+        )
+
+        np.save(
+            os.path.join(
+                args.save_path,
+                'relation_code'
+            ),
+            relation_code
+        )
+
+        # Save shared decoder weights
+        relation_decoder = (
+            model.relation_decoder.weight
+            .detach()
+            .cpu()
+            .numpy()
+        )
+
+        np.save(
+            os.path.join(
+                args.save_path,
+                'relation_decoder'
+            ),
+            relation_decoder
+        )
+
+        # Save reconstructed full relation embeddings
+        with torch.no_grad():
+            reconstructed_relation = (
+                model.reconstruct_relation(
+                    model.relation_code
+                )
+                .detach()
+                .cpu()
+                .numpy()
+            )
+
+        np.save(
+            os.path.join(
+                args.save_path,
+                'reconstructed_relation_embedding'
+            ),
+            reconstructed_relation
+        )
+
+    else:
+
+        relation_embedding = (
+            model.relation_embedding
+            .detach()
+            .cpu()
+            .numpy()
+        )
+
+        np.save(
+            os.path.join(
+                args.save_path,
+                'relation_embedding'
+            ),
+            relation_embedding
+        )
 
 def read_triple(file_path, entity2id, relation2id):
     '''
@@ -229,7 +295,291 @@ def main(args):
         double_relation_embedding=args.double_relation_embedding,
         low_rank_dim=args.low_rank_dim
     )
+
+    # =====================================================
+    # Model Parameter Statistics
+    # =====================================================
+    total_params = sum(
+        p.numel() for p in kge_model.parameters()
+        if p.requires_grad
+    )
+
+    entity_params = kge_model.entity_embedding.numel()
+
+    if args.model == 'ERotatE':
+        relation_code_params = kge_model.relation_code.numel()
+        decoder_params = kge_model.relation_decoder.weight.numel()
+        relation_params = relation_code_params + decoder_params
+
+        rotate_relation_params = (
+            args.nrelation * kge_model.relation_dim
+        )
+
+        relation_reduction = (
+            1.0 - relation_params / rotate_relation_params
+        ) * 100.0
+
+        equivalent_rotate_total_params = (
+            entity_params + rotate_relation_params
+        )
+
+        total_model_reduction = (
+            1.0 - total_params / equivalent_rotate_total_params
+        ) * 100.0
+
+        logging.info('Total trainable parameters: %d' % total_params)
+        logging.info('Entity parameters: %d' % entity_params)
+        logging.info(
+            'ERotatE relation code parameters: %d'
+            % relation_code_params
+        )
+        logging.info(
+            'ERotatE decoder parameters: %d'
+            % decoder_params
+        )
+        logging.info(
+            'ERotatE total relation parameters: %d'
+            % relation_params
+        )
+        logging.info(
+            'Equivalent RotatE relation parameters: %d'
+            % rotate_relation_params
+        )
+        logging.info(
+            'Relation parameter reduction: %.2f%%'
+            % relation_reduction
+        )
+        logging.info(
+            'Total-model parameter reduction: %.2f%%'
+            % total_model_reduction
+        )
+
+    else:
+        relation_params = kge_model.relation_embedding.numel()
+
+        logging.info('Total trainable parameters: %d' % total_params)
+        logging.info('Entity parameters: %d' % entity_params)
+        logging.info('Relation parameters: %d' % relation_params)
+
+    parameter_memory_mb = total_params * 4 / (1024 ** 2)
+    logging.info(
+        'Approximate trainable parameter memory: %.2f MB'
+        % parameter_memory_mb
+    )
+
+    logging.info('Model Parameter Configuration:')
+    for name, param in kge_model.named_parameters():
+        logging.info(
+            'Parameter %s: %s, require_grad = %s'
+            % (name, str(param.size()), str(param.requires_grad))
+        )
+
+    if args.cuda:
+        kge_model = kge_model.cuda()
+
+    if args.do_train:
+        train_dataloader_head = DataLoader(
+            TrainDataset(
+                train_triples,
+                nentity,
+                nrelation,
+                args.negative_sample_size,
+                'head-batch'
+            ),
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=max(1, args.cpu_num//2),
+            collate_fn=TrainDataset.collate_fn
+        )
+
+        train_dataloader_tail = DataLoader(
+            TrainDataset(
+                train_triples,
+                nentity,
+                nrelation,
+                args.negative_sample_size,
+                'tail-batch'
+            ),
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=max(1, args.cpu_num//2),
+            collate_fn=TrainDataset.collate_fn
+        )
+
+        train_iterator = BidirectionalOneShotIterator(
+            train_dataloader_head,
+            train_dataloader_tail
+        )
+
+        current_learning_rate = args.learning_rate
+        optimizer = torch.optim.Adam(
+            filter(lambda p: p.requires_grad, kge_model.parameters()),
+            lr=current_learning_rate
+        )
+
+        if args.warm_up_steps:
+            warm_up_steps = args.warm_up_steps
+        else:
+            warm_up_steps = args.max_steps // 2
+
+    if args.init_checkpoint:
+        override_config(args)
+    elif args.data_path is None:
+        raise ValueError('one of init_checkpoint/data_path must be choosed.')
+
+    if args.do_train and args.save_path is None:
+        raise ValueError('Where do you want to save your trained model?')
     
+    if args.save_path and not os.path.exists(args.save_path):
+        os.makedirs(args.save_path)
+    
+    # Write logs to checkpoint and console
+    set_logger(args)
+    
+    with open(os.path.join(args.data_path, 'entities.dict')) as fin:
+        entity2id = dict()
+        for line in fin:
+            eid, entity = line.strip().split('\t')
+            entity2id[entity] = int(eid)
+
+    with open(os.path.join(args.data_path, 'relations.dict')) as fin:
+        relation2id = dict()
+        for line in fin:
+            rid, relation = line.strip().split('\t')
+            relation2id[relation] = int(rid)
+    
+    # Read regions for Countries S* datasets
+    if args.countries:
+        regions = list()
+        with open(os.path.join(args.data_path, 'regions.list')) as fin:
+            for line in fin:
+                region = line.strip()
+                regions.append(entity2id[region])
+        args.regions = regions
+
+    nentity = len(entity2id)
+    nrelation = len(relation2id)
+    
+    args.nentity = nentity
+    args.nrelation = nrelation
+    
+    logging.info('Model: %s' % args.model)
+    logging.info('Data Path: %s' % args.data_path)
+    logging.info('#entity: %d' % nentity)
+    logging.info('#relation: %d' % nrelation)
+    
+    train_triples = read_triple(os.path.join(args.data_path, 'train.txt'), entity2id, relation2id)
+    logging.info('#train: %d' % len(train_triples))
+    valid_triples = read_triple(os.path.join(args.data_path, 'valid.txt'), entity2id, relation2id)
+    logging.info('#valid: %d' % len(valid_triples))
+    test_triples = read_triple(os.path.join(args.data_path, 'test.txt'), entity2id, relation2id)
+    logging.info('#test: %d' % len(test_triples))
+    
+    #All true triples
+    all_true_triples = train_triples + valid_triples + test_triples
+    
+    kge_model = KGEModel(
+        model_name=args.model,
+        nentity=nentity,
+        nrelation=nrelation,
+        hidden_dim=args.hidden_dim,
+        gamma=args.gamma,
+        double_entity_embedding=args.double_entity_embedding,
+        double_relation_embedding=args.double_relation_embedding,
+        low_rank_dim=args.low_rank_dim
+    )
+    
+    # =====================================================
+# Model Parameter Statistics
+# =====================================================
+
+total_params = sum(
+    p.numel() for p in kge_model.parameters()
+    if p.requires_grad
+)
+
+entity_params = kge_model.entity_embedding.numel()
+
+if args.model == 'ERotatE':
+
+    relation_code_params = (
+        kge_model.relation_code.numel()
+    )
+
+    decoder_params = (
+        kge_model.relation_decoder.weight.numel()
+    )
+
+    relation_params = (
+        relation_code_params + decoder_params
+    )
+
+    # Equivalent RotatE relation parameter count
+    rotate_relation_params = (
+        args.nrelation * kge_model.relation_dim
+    )
+
+    relation_reduction = (
+        1.0 -
+        relation_params / rotate_relation_params
+    ) * 100.0
+
+    logging.info(
+        'Total trainable parameters: %d'
+        % total_params
+    )
+
+    logging.info(
+        'Entity parameters: %d'
+        % entity_params
+    )
+
+    logging.info(
+        'ERotatE relation code parameters: %d'
+        % relation_code_params
+    )
+
+    logging.info(
+        'ERotatE decoder parameters: %d'
+        % decoder_params
+    )
+
+    logging.info(
+        'ERotatE total relation parameters: %d'
+        % relation_params
+    )
+
+    logging.info(
+        'Equivalent RotatE relation parameters: %d'
+        % rotate_relation_params
+    )
+
+    logging.info(
+        'Relation parameter reduction: %.2f%%'
+        % relation_reduction
+    )
+
+else:
+
+    relation_params = (
+        kge_model.relation_embedding.numel()
+    )
+
+    logging.info(
+        'Total trainable parameters: %d'
+        % total_params
+    )
+
+    logging.info(
+        'Entity parameters: %d'
+        % entity_params
+    )
+
+    logging.info(
+        'Relation parameters: %d'
+        % relation_params
+    )
+
     logging.info('Model Parameter Configuration:')
     for name, param in kge_model.named_parameters():
         logging.info('Parameter %s: %s, require_grad = %s' % (name, str(param.size()), str(param.requires_grad)))
@@ -284,6 +634,15 @@ def main(args):
     
     step = init_step
     
+    # =====================================================
+    # Efficiency Measurement
+    # =====================================================
+
+    experiment_start_time = time.time()
+
+    if args.cuda:
+        torch.cuda.reset_peak_memory_stats()
+        
     logging.info('Start Training...')
     logging.info('init_step = %d' % init_step)
     logging.info('batch_size = %d' % args.batch_size)
@@ -300,7 +659,12 @@ def main(args):
         logging.info('learning_rate = %f' % current_learning_rate)
 
         training_logs = []
-        
+        # =====================================================
+        # Pure Training Time Measurement
+        # =====================================================
+
+        training_loop_start_time = time.time()
+        validation_time_total = 0.0
         #Training Loop
         for step in range(init_step, args.max_steps):
             
@@ -333,17 +697,61 @@ def main(args):
                 training_logs = []
                 
             if args.do_valid and step % args.valid_steps == 0:
+
+                validation_start_time = time.time()
+
                 logging.info('Evaluating on Valid Dataset...')
-                metrics = kge_model.test_step(kge_model, valid_triples, all_true_triples, args)
+
+                metrics = kge_model.test_step(
+                    kge_model,
+                    valid_triples,
+                    all_true_triples,
+                    args
+                )
+
                 log_metrics('Valid', step, metrics)
+
+                validation_end_time = time.time()
+
+                validation_time_total += (
+                    validation_end_time - validation_start_time
+                )
+
+        training_loop_end_time = time.time()
         
         save_variable_list = {
             'step': step, 
             'current_learning_rate': current_learning_rate,
             'warm_up_steps': warm_up_steps
         }
+        
+        
         save_model(kge_model, optimizer, save_variable_list, args)
         
+       
+
+        training_loop_total_time = (
+            training_loop_end_time - training_loop_start_time
+        )
+
+        pure_training_time = (
+            training_loop_total_time - validation_time_total
+        )
+
+        logging.info(
+            'Pure training time: %.2f seconds'
+            % pure_training_time
+        )
+
+        logging.info(
+            'Pure training time: %.2f minutes'
+            % (pure_training_time / 60.0)
+        )
+
+        logging.info(
+            'Intermediate validation time: %.2f minutes'
+            % (validation_time_total / 60.0)
+        )
     if args.do_valid:
         logging.info('Evaluating on Valid Dataset...')
         metrics = kge_model.test_step(kge_model, valid_triples, all_true_triples, args)
@@ -353,7 +761,34 @@ def main(args):
         logging.info('Evaluating on Test Dataset...')
         metrics = kge_model.test_step(kge_model, test_triples, all_true_triples, args)
         log_metrics('Test', step, metrics)
-    
+    # =====================================================
+    # End Efficiency Measurement
+    # =====================================================
+
+    experiment_end_time = time.time()
+
+    elapsed_time = experiment_end_time - experiment_start_time
+
+    logging.info(
+        'Total experiment time: %.2f seconds'
+        % elapsed_time
+    )
+
+    logging.info(
+        'Total experiment time: %.2f minutes'
+        % (elapsed_time / 60.0)
+    )
+
+    if args.cuda:
+
+        peak_memory_bytes = torch.cuda.max_memory_allocated()
+
+        peak_memory_mb = peak_memory_bytes / (1024 ** 2)
+
+        logging.info(
+            'Peak GPU memory allocated: %.2f MB'
+            % peak_memory_mb
+        )
     if args.evaluate_train:
         logging.info('Evaluating on Training Dataset...')
         metrics = kge_model.test_step(kge_model, train_triples, all_true_triples, args)
