@@ -103,22 +103,40 @@ class KGEModel(nn.Module):
             raise ValueError('RotatE should use --double_entity_embedding')
 
         if model_name == 'ComplEx' and (not double_entity_embedding or not double_relation_embedding):
-            raise ValueError('%s should use --double_entity_embedding' % model_name)
+            raise ValueError('%s should use --double_entity_embedding' % model_name)    
     
     def get_relation_representation(self, relation_index):
 
         if self.model_name == 'ERotatE':
 
-            relation_code = torch.index_select(
-                self.relation_code,
-                dim=0,
-                index=relation_index
+            # Identify unique relations in the current batch
+            unique_relations, inverse_indices = torch.unique(
+                relation_index,
+                return_inverse=True
             )
 
-            relation = self.reconstruct_relation(relation_code)
+            # Retrieve latent codes for unique relations only
+            unique_relation_code = torch.index_select(
+                self.relation_code,
+                dim=0,
+                index=unique_relations
+            )
+
+            # Reconstruct unique relations only
+            unique_relation = self.reconstruct_relation(
+                unique_relation_code
+            )
+
+            # Restore the original order of relations
+            relation = torch.index_select(
+                unique_relation,
+                dim=0,
+                index=inverse_indices
+            )
 
         else:
 
+            # Original full-dimensional relation embeddings
             relation = torch.index_select(
                 self.relation_embedding,
                 dim=0,
@@ -126,6 +144,7 @@ class KGEModel(nn.Module):
             )
 
         return relation
+
    
     def forward(self, sample, mode='single'):
         '''
