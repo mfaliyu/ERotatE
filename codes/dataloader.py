@@ -45,7 +45,7 @@ class TrainDataset(Dataset):
                     invert=True
                 )
             elif self.mode == 'tail-batch':
-                mask = np.in1d(
+                mask = np.isin(
                     negative_sample, 
                     self.true_tail[(head, relation)], 
                     assume_unique=True, 
